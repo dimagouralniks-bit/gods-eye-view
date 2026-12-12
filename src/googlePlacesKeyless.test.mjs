@@ -22,7 +22,7 @@ function invokeRoute(handler, { method = 'GET', url = '/', remoteAddress = '127.
     const req = {
       method,
       url,
-      headers: {},
+      headers: { host: '127.0.0.1:4173', origin: 'http://127.0.0.1:4173' },
       socket: { remoteAddress },
     };
     const res = {
