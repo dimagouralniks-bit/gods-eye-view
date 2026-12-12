@@ -1213,6 +1213,33 @@ const REALTIME_DEBUG_LOG_FILE = path.join(REALTIME_DEBUG_LOG_DIR, 'realtime-conv
 const REALTIME_DEBUG_LOG_MAX_BYTES = 8 * 1024 * 1024;
 
 /**
+ * Append one line to the voice debug log unless the file would exceed
+ * REALTIME_DEBUG_LOG_MAX_BYTES. The size check and the write use the same open
+ * descriptor and run synchronously, so concurrent requests in this process
+ * cannot interleave between them and push the file past the cap. Returns
+ * false (writing nothing) when the line does not fit.
+ */
+function appendRealtimeDebugLogLine(line) {
+  const bytes = Buffer.from(line, 'utf8');
+  if (bytes.length > REALTIME_DEBUG_LOG_MAX_BYTES) return false;
+  fs.mkdirSync(REALTIME_DEBUG_LOG_DIR, { recursive: true });
+  const fd = fs.openSync(
+    REALTIME_DEBUG_LOG_FILE,
+    fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW ?? 0),
+    0o600,
+  );
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error('Realtime debug log is not a regular file');
+    if (stat.size + bytes.length > REALTIME_DEBUG_LOG_MAX_BYTES) return false;
+    fs.writeSync(fd, bytes);
+    return true;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
  * Vite plugin: CelesTrak TLE proxy.
  *
  * CelesTrak does not send CORS headers, so this middleware fetches
@@ -4015,19 +4042,42 @@ export function openAiRealtimeProxy() {
         res.end(JSON.stringify({ error: 'Method not allowed' }));
         return;
       }
+      // Same gate as Provider Settings: a browser "simple" POST (text/plain,
+      // sendBeacon, no-cors) from any other page must not reach the disk.
+      const admission = admitKeySetupRequest({
+        method: req.method,
+        remoteAddress: req.socket?.remoteAddress,
+        hostHeader: req.headers?.host,
+        protocol: req.socket?.encrypted ? 'https:' : 'http:',
+        origin: req.headers?.origin,
+        contentType: req.headers?.['content-type'],
+        proxyHeaders: req.headers || {},
+        env: process.env,
+      });
+      if (!admission.ok) {
+        res.statusCode = admission.status;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ error: admission.error }));
+        return;
+      }
 
       try {
         const body = await readRequestBody(req, REALTIME_DEBUG_LOG_MAX_BYTES);
         const record = JSON.parse(body || '{}');
-        fs.mkdirSync(REALTIME_DEBUG_LOG_DIR, { recursive: true });
-        fs.appendFileSync(REALTIME_DEBUG_LOG_FILE, `${JSON.stringify({
+        const line = `${JSON.stringify({
           loggedAt: new Date().toISOString(),
           ...record,
-        })}\n`);
+        })}\n`;
+        if (!appendRealtimeDebugLogLine(line)) {
+          res.statusCode = 413;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ error: 'Realtime debug log is full; delete .gev-logs/realtime-conversations.jsonl to resume logging' }));
+          return;
+        }
         res.statusCode = 204;
         res.end();
       } catch (error) {
-        res.statusCode = 400;
+        res.statusCode = error?.code === 'BODY_TOO_LARGE' ? 413 : 400;
         res.setHeader('Content-Type', 'application/json');
         res.end(JSON.stringify({ error: error?.message || 'Failed to write Realtime debug log' }));
       }
@@ -4244,7 +4294,9 @@ function readRequestBody(req, maxBytes = 1024 * 1024) {
     req.on('data', (chunk) => {
       total += chunk.length;
       if (total > maxBytes) {
-        reject(new Error(`Request body exceeds ${maxBytes} bytes`));
+        const error = new Error(`Request body exceeds ${maxBytes} bytes`);
+        error.code = 'BODY_TOO_LARGE';
+        reject(error);
         req.destroy();
         return;
       }
