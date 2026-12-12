@@ -33,6 +33,7 @@ import { trackBackfillProxies } from './aircraft/tracks.js';
 import { aisLiveProxy } from './vessels/ais-live.js';
 import { readResponseTextCapped, readResponseJsonCapped, coalesceProxyRequest, readCappedResponseText } from './common/http.js';
 import { requiredFiniteQueryNumber, clampInt } from './common/query.js';
+import { localHostGuard } from './common/hostGuard.js';
 export { adsbLolFallbackAnchor, readResponseTextCapped, readResponseJsonCapped, coalesceProxyRequest, requiredFiniteQueryNumber };
 
 import fs from 'node:fs';
@@ -6162,6 +6163,7 @@ function keySetupEndpoint() {
 /** Construct the local provider plugins in their established order. */
 export function localProviderPlugins() {
   return [
+      localHostGuard(),
       openSkyProxy(),
       celestrakProxy(),
       tomtomProxy(),
