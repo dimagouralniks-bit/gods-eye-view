@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import { createAisStreamAdapter } from '../../../src/data/aisStreamAdapter.js';
 import { parseSilenceTimeoutEnv } from '../../../src/data/aisWatchdog.js';
 import { clampInt } from '../common/query.js';
+import { admitProviderSpend } from '../common/admission.js';
 import {
   AISSTREAM_CACHE_MAX,
   AISSTREAM_STALE_MS,
@@ -72,6 +73,7 @@ let _aisWebSocketImpl;
 export function aisLiveProxy() {
   function install(middlewares) {
     middlewares.use('/api/ais-live', async (req, res) => {
+      if (!admitProviderSpend(req, res)) return;
       try {
         ensureAisStreamConnection();
         const incoming = new URL(req.url || '', 'http://localhost');
