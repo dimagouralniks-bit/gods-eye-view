@@ -204,12 +204,7 @@ export function admitKeySetupRequest({
   proxyHeaders = {},
   env = {},
 } = {}) {
-  // A request carrying reverse-proxy / CDN forwarding headers did not originate
-  // on this machine, whatever its socket says. Refuse them outright as defense
-  // in depth — the shipped tunnel (Pinokio) is force-closed at boot, so these
-  // only appear when someone has deliberately fronted the dev server.
-  const PROXY_SIGNALS = ['forwarded', 'via', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-port', 'x-forwarded-proto', 'x-real-ip', 'cf-connecting-ip', 'cf-ray'];
-  if (PROXY_SIGNALS.some((name) => String(proxyHeaders[name] || '').trim() !== '')) {
+  if (hasProxySignal(proxyHeaders)) {
     return { ok: false, status: 403, error: 'Provider Settings does not answer proxied requests' };
   }
   // Every sharing signal the launcher recognizes (scripts/pinokio-preflight.mjs)
@@ -240,26 +235,90 @@ export function admitKeySetupRequest({
     return { ok: false, status: 403, error: 'Provider Settings requires an exact local Origin' };
   }
   if (origin !== undefined && origin !== null && origin !== '') {
-    let parsedOrigin;
-    try {
-      parsedOrigin = new URL(String(origin));
-    } catch {
-      return { ok: false, status: 403, error: 'Unrecognized Origin refused' };
-    }
-    const exactOrigin = parsedOrigin.username === ''
-      && parsedOrigin.password === ''
-      && parsedOrigin.pathname === '/'
-      && parsedOrigin.search === ''
-      && parsedOrigin.hash === ''
-      && parsedOrigin.origin === authority;
-    if (!exactOrigin) {
-      return { ok: false, status: 403, error: 'Cross-origin requests are refused' };
-    }
+    const verdict = exactOriginVerdict(origin, authority);
+    if (verdict) return verdict;
   }
   if (method === 'POST' && !String(contentType || '').toLowerCase().startsWith('application/json')) {
     return { ok: false, status: 415, error: 'Content-Type must be application/json' };
   }
   return { ok: true };
+}
+
+/**
+ * The admission gate for every dev/preview route that spends a provider
+ * credential (Google, OpenAI, TomTom, FIRMS, OpenSky, Launch Library, TfL,
+ * AISStream). Same rule as Provider Settings — no forwarding headers, loopback
+ * socket, local Host, exact same Origin, JSON-only POST — because these
+ * handlers end the response before Vite's own CORS and host checks run.
+ *
+ * Origin is required, with one exception: browsers omit Origin on same-origin
+ * GETs (fetch and <img>), so a GET without Origin is admitted only when the
+ * browser itself marks it `Sec-Fetch-Site: same-origin`. A page on another
+ * site cannot set that forbidden header, and a cross-site browser request
+ * carries `cross-site` / `same-site` instead.
+ *
+ * @returns {{ok: true} | {ok: false, status: number, error: string}}
+ */
+export function admitProviderSpendRequest({
+  method,
+  remoteAddress,
+  hostHeader,
+  protocol = 'http:',
+  origin,
+  fetchSite,
+  contentType,
+  proxyHeaders = {},
+} = {}) {
+  if (hasProxySignal(proxyHeaders)) {
+    return { ok: false, status: 403, error: 'Provider proxies do not answer proxied requests' };
+  }
+  if (!LOOPBACK_ADDRESSES.has(String(remoteAddress || ''))) {
+    return { ok: false, status: 403, error: 'Provider proxies answer only the machine running the server' };
+  }
+  const authority = localAuthority(hostHeader, protocol);
+  if (!authority) {
+    return { ok: false, status: 403, error: 'Provider proxies answer only local hostnames' };
+  }
+  if (origin !== undefined && origin !== null && origin !== '') {
+    const verdict = exactOriginVerdict(origin, authority);
+    if (verdict) return verdict;
+  } else if (method === 'POST' || String(fetchSite || '').trim().toLowerCase() !== 'same-origin') {
+    return { ok: false, status: 403, error: 'Provider proxies require an exact local Origin' };
+  }
+  if (method === 'POST' && !String(contentType || '').toLowerCase().startsWith('application/json')) {
+    return { ok: false, status: 415, error: 'Content-Type must be application/json' };
+  }
+  return { ok: true };
+}
+
+// A request carrying reverse-proxy / CDN forwarding headers did not originate
+// on this machine, whatever its socket says. Refuse them outright as defense
+// in depth — the shipped tunnel (Pinokio) is force-closed at boot, so these
+// only appear when someone has deliberately fronted the dev server.
+const PROXY_SIGNALS = ['forwarded', 'via', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-port', 'x-forwarded-proto', 'x-real-ip', 'cf-connecting-ip', 'cf-ray'];
+
+function hasProxySignal(headers) {
+  return PROXY_SIGNALS.some((name) => String(headers?.[name] || '').trim() !== '');
+}
+
+/** Null when `origin` is exactly `authority`; otherwise the refusal. */
+function exactOriginVerdict(origin, authority) {
+  let parsedOrigin;
+  try {
+    parsedOrigin = new URL(String(origin));
+  } catch {
+    return { ok: false, status: 403, error: 'Unrecognized Origin refused' };
+  }
+  const exactOrigin = parsedOrigin.username === ''
+    && parsedOrigin.password === ''
+    && parsedOrigin.pathname === '/'
+    && parsedOrigin.search === ''
+    && parsedOrigin.hash === ''
+    && parsedOrigin.origin === authority;
+  if (!exactOrigin) {
+    return { ok: false, status: 403, error: 'Cross-origin requests are refused' };
+  }
+  return null;
 }
 
 /** @returns {Set<string>} every env var the panel is allowed to write. */

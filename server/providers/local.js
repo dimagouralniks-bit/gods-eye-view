@@ -33,6 +33,7 @@ import { trackBackfillProxies } from './aircraft/tracks.js';
 import { aisLiveProxy } from './vessels/ais-live.js';
 import { readResponseTextCapped, readResponseJsonCapped, coalesceProxyRequest, readCappedResponseText } from './common/http.js';
 import { requiredFiniteQueryNumber, clampInt } from './common/query.js';
+import { admitProviderSpend } from './common/admission.js';
 export { adsbLolFallbackAnchor, readResponseTextCapped, readResponseJsonCapped, coalesceProxyRequest, requiredFiniteQueryNumber };
 
 import fs from 'node:fs';
@@ -411,45 +412,55 @@ const _overpassRateLimiter = makeRateLimiter({ windowMs: 60_000, max: 90, global
 const _militaryInstallationsRateLimiter = makeRateLimiter({ windowMs: 60_000, max: 90, globalMax: 300 });
 const _routeRateLimiter = makeRateLimiter({ windowMs: 60_000, max: 60, globalMax: 200 });
 
+/** Default requests/min/IP when GEV_RATELIMIT_*_PER_MIN is unset (matches the Pinokio launcher). */
+const GOOGLE_RATE_LIMIT_DEFAULT_PER_MIN = 120;
+const OPENAI_RATE_LIMIT_DEFAULT_PER_MIN = 30;
+
 /**
- * Opt-in per-IP rate limiter for the cost-bearing API proxies (OpenAI / Google).
- * DEFAULT IS UNLIMITED: when the env var is unset, `0`, or non-numeric, this
- * returns `null` and the caller skips the check entirely — a runtime no-op that
- * preserves the original behavior. Only a positive integer N enables a fixed
+ * Per-IP rate limiter for the cost-bearing API proxies (OpenAI / Google).
+ * An unset, blank, or non-numeric env value uses `defaultMax`; only an
+ * explicit `0` (or a negative number) turns the limit off and returns `null`,
+ * which the caller treats as unlimited. A positive integer N enables a fixed
  * 60s window of N requests/IP (built lazily once, then reused so its per-IP
  * window state persists across requests). The global backstop is set to a
  * generous multiple of the per-IP cap so a single host can't starve the rest.
  *
  * @param {string|undefined} envValue - Raw env value (requests/min/IP).
+ * @param {number} defaultMax - Cap applied when envValue is unset or unparseable.
  * @returns {((key:string)=>boolean)|null} An `allow(key)` fn, or null when unlimited.
  */
-function makeOptInRateLimiter(envValue) {
-  const max = Number(envValue);
-  if (!Number.isFinite(max) || max <= 0) return null; // unset/0/garbage -> unlimited
+function makeOptInRateLimiter(envValue, defaultMax) {
+  const raw = String(envValue ?? '').trim();
+  let max = raw === '' ? defaultMax : Number(raw);
+  if (!Number.isFinite(max)) max = defaultMax;
+  if (max <= 0) return null; // explicit 0 -> unlimited
   return makeRateLimiter({ windowMs: 60_000, max: Math.floor(max), globalMax: Math.floor(max) * 20 });
 }
 // Built LAZILY on first request, NOT at module load: `.env` values are applied to process.env later
 // (the plugin config hook calls loadEnv → process.env, AFTER this module is imported), so reading
 // process.env here at import time would always see them unset and silently stay unlimited even when
 // configured via .env. Building on first request (like the OPENAI_API_KEY reads) sees the loaded env;
-// the result is cached so the limiter's per-IP window state persists. `null` = unlimited (default).
+// the result is cached so the limiter's per-IP window state persists. `null` = explicitly unlimited.
 let _openAiRateLimiter; // undefined = not built yet; null = unlimited; fn = active limiter
 let _googleRateLimiter;
-/** OpenAI cost endpoints (realtime/token + hud-summary). Null = unlimited (default). */
+/** OpenAI cost endpoints (realtime/token + hud-summary). Null = explicitly unlimited. */
 function openAiRateLimiter() {
-  if (_openAiRateLimiter === undefined) _openAiRateLimiter = makeOptInRateLimiter(process.env.GEV_RATELIMIT_OPENAI_PER_MIN);
+  if (_openAiRateLimiter === undefined) {
+    _openAiRateLimiter = makeOptInRateLimiter(process.env.GEV_RATELIMIT_OPENAI_PER_MIN, OPENAI_RATE_LIMIT_DEFAULT_PER_MIN);
+  }
   return _openAiRateLimiter;
 }
-/** Google cost endpoint (nearby-places). Null = unlimited (default). */
+/** Google cost endpoints (Places + the CCTV Street View fallback). Null = explicitly unlimited. */
 function googleRateLimiter() {
-  if (_googleRateLimiter === undefined) _googleRateLimiter = makeOptInRateLimiter(process.env.GEV_RATELIMIT_GOOGLE_PER_MIN);
+  if (_googleRateLimiter === undefined) {
+    _googleRateLimiter = makeOptInRateLimiter(process.env.GEV_RATELIMIT_GOOGLE_PER_MIN, GOOGLE_RATE_LIMIT_DEFAULT_PER_MIN);
+  }
   return _googleRateLimiter;
 }
 
 /**
- * Apply an opt-in limiter to a request, writing a 429 when over the cap.
- * When `limiter` is null (unlimited, the default) this is a no-op returning
- * `true`, so the handler proceeds exactly as before.
+ * Apply a provider limiter to a request, writing a 429 when over the cap.
+ * When `limiter` is null (explicitly unlimited) this is a no-op returning `true`.
  *
  * @param {((key:string)=>boolean)|null} limiter
  * @param {import('http').IncomingMessage} req
@@ -457,7 +468,7 @@ function googleRateLimiter() {
  * @returns {boolean} True if the request may proceed; false if a 429 was sent.
  */
 function enforceOptInRateLimit(limiter, req, res) {
-  if (!limiter) return true; // unlimited (default) — no behavior change
+  if (!limiter) return true;
   if (limiter(clientKey(req))) return true;
   res.statusCode = 429;
   res.setHeader('Content-Type', 'application/json');
@@ -1417,6 +1428,7 @@ function rocketLaunchesProxy() {
         send(res, 405, JSON.stringify({ error: 'Method Not Allowed' }), 'NONE');
         return;
       }
+      if (!admitProviderSpend(req, res)) return;
       await loadDiskCache();
       const now = Date.now();
       if (cache && now - cache.at < ttlMs) {
@@ -1582,6 +1594,7 @@ function tomtomProxy() {
     name: 'tomtom-proxy',
     configureServer(server) {
       server.middlewares.use('/api/tomtom', async (req, res) => {
+        if (!admitProviderSpend(req, res)) return;
         // Sanitized responses only (proxy/security baseline): no upstream
         // error details, and never echo the key or the upstream URL.
         const sendJson = (status, obj, extraHeaders = {}) => {
@@ -1839,6 +1852,7 @@ function firmsProxy() {
     name: 'firms-proxy',
     configureServer(server) {
       server.middlewares.use('/api/firms', async (req, res) => {
+        if (!admitProviderSpend(req, res)) return;
         const sendJson = (status, obj) => {
           if (res.headersSent) return;
           res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -3733,6 +3747,7 @@ function cctvProxy() {
     name: 'cctv-proxy',
     configureServer(server) {
       server.middlewares.use('/api/cctv', async (req, res) => {
+        if (!admitProviderSpend(req, res)) return;
         try {
           const sources = await getCctvSources();
           const sourceById = new Map(sources.map((source) => [source.id, source]));
@@ -3891,6 +3906,14 @@ function cctvProxy() {
             return;
           }
 
+          if (
+            googleServerApiKey()
+            && Number.isFinite(lat)
+            && Number.isFinite(lon)
+            && !enforceOptInRateLimit(googleRateLimiter(), req, res)
+          ) {
+            return;
+          }
           const sv = await streetViewFallback({ lat, lon, heading, fov, pitch });
           if (sv?.ok) {
             setHealth(cameraId, {
@@ -3953,6 +3976,7 @@ export function openAiRealtimeProxy() {
         res.end(JSON.stringify({ error: 'Method not allowed' }));
         return;
       }
+      if (!admitProviderSpend(req, res)) return;
 
       const apiKey = process.env.OPENAI_API_KEY;
       const keyless = keylessHudSummaryResponse(apiKey);
@@ -3964,7 +3988,7 @@ export function openAiRealtimeProxy() {
         return;
       }
 
-      // Opt-in per-IP throttle (GEV_RATELIMIT_OPENAI_PER_MIN). Keyless HUD
+      // Per-IP throttle (GEV_RATELIMIT_OPENAI_PER_MIN, on by default). Keyless HUD
       // fallback has no provider cost and resolves above without consuming a
       // paid-endpoint quota slot.
       if (!enforceOptInRateLimit(openAiRateLimiter(), req, res)) return;
@@ -4040,8 +4064,9 @@ export function openAiRealtimeProxy() {
         res.end(JSON.stringify({ error: 'Method not allowed' }));
         return;
       }
+      if (!admitProviderSpend(req, res)) return;
 
-      // Opt-in per-IP throttle (GEV_RATELIMIT_OPENAI_PER_MIN). No-op when unset.
+      // Per-IP throttle (GEV_RATELIMIT_OPENAI_PER_MIN; on by default, 0 disables).
       if (!enforceOptInRateLimit(openAiRateLimiter(), req, res)) return;
 
       const apiKey = process.env.OPENAI_API_KEY;
@@ -4296,6 +4321,7 @@ export function googlePlacesContextProxy() {
         res.end(JSON.stringify({ error: 'Method not allowed', places: [] }));
         return;
       }
+      if (!admitProviderSpend(req, res)) return;
 
       // Keyless place context has no provider cost, so it resolves before the
       // paid-endpoint limiter can consume or exhaust quota (mirrors the HUD
@@ -4310,7 +4336,7 @@ export function googlePlacesContextProxy() {
         return;
       }
 
-      // Opt-in per-IP throttle (GEV_RATELIMIT_GOOGLE_PER_MIN). No-op when unset.
+      // Per-IP throttle (GEV_RATELIMIT_GOOGLE_PER_MIN; on by default, 0 disables).
       // Inlined (not the shared helper) so the 429 body keeps this endpoint's
       // `places: []` contract that the client expects on every error response.
       const _grl = googleRateLimiter();
@@ -4415,6 +4441,7 @@ export function googlePlacesContextProxy() {
         res.end(JSON.stringify({ error: 'Method not allowed', places: [] }));
         return;
       }
+      if (!admitProviderSpend(req, res)) return;
 
       // Keyless place context has no provider cost, so it resolves before the
       // paid-endpoint limiter can consume or exhaust quota (mirrors the HUD
@@ -4429,7 +4456,7 @@ export function googlePlacesContextProxy() {
         return;
       }
 
-      // Opt-in per-IP throttle (GEV_RATELIMIT_GOOGLE_PER_MIN). No-op when unset.
+      // Per-IP throttle (GEV_RATELIMIT_GOOGLE_PER_MIN; on by default, 0 disables).
       // Inlined (like nearby-places) so the 429 body keeps the `places: []`
       // contract the client expects on every error response.
       const _grl = googleRateLimiter();

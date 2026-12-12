@@ -32,7 +32,12 @@ function install(plugin, preview = false) {
         this.body = body;
       },
     };
-    await routes.get(route)({ url, method }, response);
+    await routes.get(route)({
+      url,
+      method,
+      headers: { host: '127.0.0.1:4173', origin: 'http://127.0.0.1:4173' },
+      socket: { remoteAddress: '127.0.0.1' },
+    }, response);
     return response;
   };
 }

@@ -1,5 +1,6 @@
 import { getOpenSkyToken } from './opensky.js';
 import { readCappedResponseText } from '../common/http.js';
+import { admitProviderSpend } from '../common/admission.js';
 /**
  * Vite plugin: aircraft track-history backfill proxies (PRD WS-F F1/F2).
  *
@@ -62,6 +63,7 @@ export function trackBackfillProxies() {
 
   function install(middlewares) {
     middlewares.use('/api/opensky-track', async (req, res) => {
+      if (!admitProviderSpend(req, res)) return;
       try {
         const incoming = new URL(req.url || '', 'http://localhost');
         const icao24 = String(incoming.searchParams.get('icao24') || '')

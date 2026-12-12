@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { admitProviderSpend } from '../server/providers/common/admission.js';
 
 const source = ['local.js', 'common/http.js', 'aircraft/enrichment.js']
   .map(file => readFileSync(new URL(`../server/providers/${file}`, import.meta.url), 'utf8'))
@@ -32,6 +33,7 @@ function fixture(name, overrides = {}, preview = false) {
     LL2_CACHE_TTL_MS: 15 * 60_000,
     parseTerrainPoints: () => [[1, 2]],
     resolveTerrainHeightRequest: async () => { throw new Error(detail); },
+    admitProviderSpend,
     ...overrides,
   };
   const helpers = ['readResponseTextCapped', 'coalesceProxyRequest', 'launchLibraryRequestHeaders'].map(extract).join('\n');
@@ -42,7 +44,12 @@ function fixture(name, overrides = {}, preview = false) {
     logs,
     async request(url = '/', method = 'GET') {
       const response = { headersSent: false, writeHead(status, headers) { Object.assign(this, { status, headers, headersSent: true }); }, end(body) { this.body = body; } };
-      await middleware({ url, method }, response);
+      await middleware({
+        url,
+        method,
+        headers: { host: '127.0.0.1:4173', origin: 'http://127.0.0.1:4173' },
+        socket: { remoteAddress: '127.0.0.1' },
+      }, response);
       assert.doesNotMatch(response.body, /fixture-secret-token|internal\/example|<html>/);
       assert.doesNotMatch(logs.join('\n'), /fixture-secret-token|internal\/example|<html>/);
       return response;

@@ -4,6 +4,7 @@ import {
   readResponseJsonCapped,
 } from '../common/http.js';
 import { requiredFiniteQueryNumber } from '../common/query.js';
+import { admitProviderSpend } from '../common/admission.js';
 // ---------------------------------------------------------------------------
 // OpenSky OAuth2 token + response cache state
 // ---------------------------------------------------------------------------
@@ -352,6 +353,7 @@ export function openSkyProxy() {
     name: 'opensky-proxy',
     configureServer(server) {
       server.middlewares.use('/api/opensky', async (req, res) => {
+        if (!admitProviderSpend(req, res)) return;
         try {
           const requestedMode = normalizeOpenSkyAuthMode(
             process.env.OPENSKY_AUTH_MODE,
